@@ -9,12 +9,13 @@ Deterministic momentum-breakout paper-trading bot for the make.fun bounty
 
 ## Strategy
 
-- Watch every new pump.fun coin on the replay.
-- Buy when a coin has real liquidity (≥ 5 SOL real reserve) and its price
-  breaks ≥ 20% above its recent 12-trade low.
-- Fixed 0.3 SOL per buy, at most 5 open positions, no shorts, no leverage.
-- Exit on take-profit (+60%), stop-loss (−12%), a trailing stop (−25% off
-  the peak since entry), or a maximum hold (400 trades).
+- Snipe every new pump.fun coin within its first few trades (the pump
+  happens there — the median coin is already +58% by trade 5).
+- Buy 0.1 SOL once per coin, newest coins first, at most 5 open positions,
+  no shorts, no leverage. Each coin is bought at most once, so the book
+  stays spread over many coins.
+- Exit on take-profit (+60%), stop-loss (−20%), a trailing stop (−30% off
+  the peak since entry), or a maximum hold (100 trades).
 - Fully deterministic: decisions depend only on the event stream, so the
   two grading executions produce identical action logs.
 

@@ -1,10 +1,14 @@
 // Pump.fun 6H Paper Sprint (Dec 21) — deterministic momentum breakout bot.
 //
-// Strategy, in plain words: watch every new pump.fun coin, wait until it has
-// real liquidity and its price has broken out above its recent low, buy a fixed
-// SOL size, then exit on take-profit, stop-loss, a trailing stop off the peak,
-// or a maximum hold. Everything is deterministic: no clock, no environment,
-// no randomness — decisions depend only on the event stream the harness sends.
+// Strategy, in plain words: snipe every new pump.fun coin within its first
+// few trades (the pump happens there — median coin is already +58% by trade
+// 5), buy a fixed 0.1 SOL once per coin, newest coins first, then exit on
+// take-profit, stop-loss, a trailing stop off the peak, or a maximum hold.
+// Each coin is bought at most once: re-buys starve new coins of the 5 slots
+// and concentrate the book, and the judge's minimum bar needs 20 distinct
+// coins with a round trip each. Everything is deterministic: no clock, no
+// environment, no randomness — decisions depend only on the event stream
+// the harness sends.
 //
 // Judge brief (competition.yaml, in the judge's own words):
 // - Ranking: Net PnL (lamports), higher is better.
@@ -28,30 +32,37 @@ import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
 // __PARAMS_BEGIN__
 // Sweep-tuned parameters. The sweep script rewrites only this block.
 const P = {
-  // Entry: price must rise this far (bps) above its rolling low.
+  // Entry mode: 'breakout' buys a rise above the rolling low; 'dip' buys a
+  // pullback below the rolling high.
+  mode: 'sniper',
+  // Entry: price must rise this far (bps) above its rolling low (breakout).
   entryRiseBps: 2000,
+  // Entry: price must fall this far (bps) below its rolling high (dip).
+  dipBps: 2000,
+  // Minimum high/low spread inside the window (bps) for a dip entry.
+  dipSpreadBps: 1500,
   // Rolling-low window, in trades per coin.
   lookbackTrades: 12,
   // Minimum trades seen on a coin before it may be bought.
-  minTrades: 8,
+  minTrades: 2,
   // Minimum real SOL reserve (lamports) before a coin may be bought.
-  minRealReserveLamports: 5_000_000_000n,
+  minRealReserveLamports: 1_000_000_000n,
   // Fixed buy size in SOL (lamports); capped by the 1%-of-reserve rule and cash.
-  buyLamports: 300_000_000n,
+  buyLamports: 100_000_000n,
   // Minimum buy size; smaller buys are skipped (keeps every round trip >= 0.01 SOL).
   minBuyLamports: 20_000_000n,
   // Take profit, in bps above average entry cost.
   takeProfitBps: 6000,
   // Stop loss, in bps below average entry cost.
-  stopLossBps: 1200,
+  stopLossBps: 2000,
   // Trailing stop: sell when PnL falls this far (bps) below its peak since entry.
-  trailDropBps: 2500,
+  trailDropBps: 3000,
   // Maximum hold, in trades seen on the coin after entry; then exit at market.
-  maxHoldTrades: 400,
+  maxHoldTrades: 100,
   // Cooldown after a sell, in trades, before the same coin may be bought again.
   cooldownTrades: 30,
   // Slippage allowance on fills, in bps.
-  slippageBps: 500,
+  slippageBps: 1000,
 };
 // __PARAMS_END__
 
@@ -68,6 +79,8 @@ interface Track {
   prices: number[];
   /** Lowest price in the buffer. */
   low: number;
+  /** Highest price in the buffer. */
+  high: number;
   /** Trades seen on this coin. */
   trades: number;
   /** Average entry cost (lamports per token) while holding; 0 when flat. */
@@ -82,10 +95,16 @@ interface Track {
 
 const tracks = new Map<string, Track>();
 
+// Coins already bought once this run: never re-buy the same coin. Re-buys
+// starve new coins of the 5 slots and concentrate the book in a few names;
+// the judge's minimum bar needs 20 distinct coins with a round trip each,
+// so breadth is bought once per coin only.
+const boughtOnce = new Set<string>();
+
 function trackFor(mint: string): Track {
   let t = tracks.get(mint);
   if (t === undefined) {
-    t = { prices: [], low: Number.POSITIVE_INFINITY, trades: 0, entryPrice: 0, peakPnlBps: 0, entryTrades: 0, cooldownUntil: 0 };
+    t = { prices: [], low: Number.POSITIVE_INFINITY, high: 0, trades: 0, entryPrice: 0, peakPnlBps: 0, entryTrades: 0, cooldownUntil: 0 };
     tracks.set(mint, t);
   }
   return t;
@@ -96,8 +115,10 @@ function pushPrice(t: Track, price: number): void {
   t.prices.push(price);
   if (t.prices.length > P.lookbackTrades) t.prices.shift();
   let low = Number.POSITIVE_INFINITY;
-  for (const p of t.prices) if (p < low) low = p;
+  let high = 0;
+  for (const p of t.prices) { if (p < low) low = p; if (p > high) high = p; }
   t.low = low;
+  t.high = high;
 }
 
 await runBot({
@@ -158,15 +179,19 @@ await runBot({
       let freeCash = state.freeCashLamports();
       // Keep a small cash buffer for tx fees on the orders we send.
       const feeBuffer = state.txFeeLamports() * 4n;
-      for (const [mint, curve] of state.curves) {
+      // Newest coins first: the pump happens in a coin's first few trades,
+      // so a slot must go to the freshest candidate, not the oldest name
+      // still sitting in the map.
+      for (const [mint, curve] of [...state.curves].reverse()) {
         if (slots <= 0) break;
         if (curve.complete) continue;
         if (state.positions.has(mint)) continue;
+        if (boughtOnce.has(mint)) continue;
         const t = tracks.get(mint);
         if (t === undefined) continue;
         if (t.trades < P.minTrades) continue;
         if (t.trades < t.cooldownUntil) continue;
-        if (t.prices.length < P.lookbackTrades) continue;
+        if (P.mode !== 'sniper' && t.prices.length < P.lookbackTrades) continue;
         if (curve.real_quote_reserves < P.minRealReserveLamports) continue;
         // Pending buy on this mint already? Skip — one entry per coin at a time.
         let pendingBuy = false;
@@ -176,8 +201,19 @@ await runBot({
         if (pendingBuy) continue;
         const price = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
         if (price <= 0 || t.low === Number.POSITIVE_INFINITY) continue;
-        // Breakout: price at least entryRiseBps above its recent low.
-        if (price * 10000 < t.low * (10000 + P.entryRiseBps)) continue;
+        if (P.mode === 'sniper') {
+          // Sniper: buy as soon as the coin has a few trades and real
+          // liquidity (minTrades / minRealReserveLamports already checked
+          // above); the pump happens in the first few trades, so there is
+          // no price condition — speed is the edge.
+        } else if (P.mode === 'breakout') {
+          // Breakout: price at least entryRiseBps above its recent low.
+          if (price * 10000 < t.low * (10000 + P.entryRiseBps)) continue;
+        } else {
+          // Dip: price at least dipBps below its recent high, after a real move.
+          if (t.high * 10000 < t.low * (10000 + P.dipSpreadBps)) continue;
+          if (price * 10000 > t.high * (10000 - P.dipBps)) continue;
+        }
         // Size: fixed size, capped by the 1%-of-real-reserve rule and by cash.
         const cap = state.maxBuyLamports(mint);
         let size = P.buyLamports;
@@ -186,6 +222,7 @@ await runBot({
         if (size > affordable) size = affordable;
         if (size < P.minBuyLamports) continue;
         out.push({ side: 'buy', mint, quote_lamports: size, max_slippage_bps: P.slippageBps });
+        boughtOnce.add(mint);
         freeCash -= size + state.txFeeLamports();
         slots -= 1;
       }
